@@ -1165,9 +1165,15 @@ def _module_scope_gate(script: str) -> None:
 
 
 def _template(script: str, values: dict[str, str]) -> str:
-    for token, replacement in values.items():
-        script = script.replace(f"@{token}@", replacement)
-    return script
+    """Payload token substitution — the shared kaggle-kernel one (ONE home).
+
+    ``KernelTemplates.substitute`` is the shared loop the kaggle lane's
+    ``render_runtime`` also uses; this wrapper keeps the laya call sites (four
+    two-pass bakes) unchanged.
+    """
+    from cli.kaggle_kernel_templates import KernelTemplates
+
+    return KernelTemplates.substitute(script, values)
 
 
 def _git_revision() -> str:
@@ -1944,6 +1950,15 @@ def evaluate_held_out(test_path, checkpoint, device):
 
 
 def main():
+    # Self-report the container session identity so the host-side log follower
+    # can persist logs/kaggle/<kernel>.session_id for the verified in-place
+    # stop. The log-stream URL is generic (carries no session id), so this is
+    # the only reliable source; KAGGLE_KERNEL_RUN_ID is the run/session id
+    # Kaggle injects into the kernel environment.
+    _session = {key: os.environ.get(key, "") for key in (
+        "KAGGLE_KERNEL_RUN_ID", "KAGGLE_SESSION_ID", "HOSTNAME")}
+    print("[kaggle-session] " + " ".join(
+        key + "=" + str(value) for key, value in _session.items()), flush=True)
     pip_install_laya()
     device = pick_device()
     train = resolve_input(TRAIN_JSONL)
@@ -1964,6 +1979,7 @@ def main():
     receipt = {
         "gpu_kind": "finetune",
         "gpu": "T4 (single)",
+        "session_env": _session,
         "run_tag": RUN_TAG,
         "laya_package": LAYA_PACKAGE,
         "base_model": str(base_model),
@@ -2407,17 +2423,20 @@ def publish_laya_dataset(decision_kind: str, *, run_tag: str,
         lane._spec().kaggle_executable)
     current = KaggleDatasets._dataset_current_version(slug)
     version = current.get("dataset_version")
+    # The argv shape is the shared `KaggleDatasets` one; only the `-r` form
+    # ("-r zip", the option's single argument) and the create-vs-version
+    # decision are laya's own. `-r` and `--dir-mode` are one argparse option:
+    # `-r --dir-mode zip` fails with "argument -r/--dir-mode: expected one
+    # argument" (fail-loud met live on the version path).
+    commands = KaggleDatasets.dataset_publish_commands(
+        executable, payload, message=f"laya inputs {run_tag}",
+        dir_mode_args=["-r", "zip"])
     if version:
         plan["action"] = "version"
-        # `-r` and `--dir-mode` are one argparse option: `-r --dir-mode
-        # zip` fails with "argument -r/--dir-mode: expected one
-        # argument" (fail-loud met live on the version path).
-        command = [executable, "datasets", "version", "-r", "zip",
-                   "-m", f"laya inputs {run_tag}",
-                   "-p", str(payload)]
+        command = commands["version"]
     else:
         plan["action"] = "create"
-        command = [executable, "datasets", "create", "-p", str(payload)]
+        command = commands["create"]
     plan["command"] = command
     _, _ = lane._run_kaggle(command)
     plan["returncode"] = 0
@@ -2452,6 +2471,8 @@ def stage_decision_kernel(*, decision_kind: str, revision: str | None = None,
       * the question schema + decision CSV stage from their SSOT bindings.
     """
     spec = _spec()
+    from cli.kaggle_kernels import KaggleKernels
+
     if decision_kind not in DECISION_BINDINGS:
         raise ValueError(f"unknown decision kind: {decision_kind!r}; "
                          f"expected {list(DECISION_BINDINGS)}")
@@ -2506,24 +2527,13 @@ def stage_decision_kernel(*, decision_kind: str, revision: str | None = None,
     template = (DECISION_KERNEL_SCRIPT if decision_kind != "laya-cli-eval"
                 else EVAL_KERNEL_SCRIPT)
     tag = run_tag or spec.run_tag_prefix + decision_tag()
-    metadata: dict[str, Any] = {
-        "id": slug,
-        "title": slug.rsplit("/", 1)[-1].replace("-", " ").title(),
-        "code_file": code_file,
-        "language": "python",
-        "kernel_type": "script",
-        "enable_gpu": True,
-        # single T4: the payload never requests the double accelerator;
-        # the script itself pins CUDA_VISIBLE_DEVICES=0.
-        "enable_internet": True,
-        # THE INPUTS TRAVEL AS THE DATASET: kernels push does NOT ship
-        # the co-located csv/schema files, so resolve_input would
-        # FileNotFoundError once boot passes — attach the dataset slug.
-        "dataset_sources": [dataset_slug],
-        "kernel_sources": [],
-        "competition_sources": [],
-        "is_private": True,
-    }
+    # single T4: the payload never requests the double accelerator; the script
+    # itself pins CUDA_VISIBLE_DEVICES=0. THE INPUTS TRAVEL AS THE DATASET:
+    # kernels push does NOT ship the co-located csv/schema files, so
+    # resolve_input would FileNotFoundError once boot passes — attach the
+    # dataset slug. The document shape is the shared KaggleKernels one.
+    metadata: dict[str, Any] = KaggleKernels.kernel_metadata(
+        slug, code_file, enable_gpu=True, dataset_sources=[dataset_slug])
     entry = DECISION_BINDINGS[decision_kind]
     staged_csv = input_receipt["staged"]
     values = {
@@ -2654,6 +2664,8 @@ def stage_finetune_kernel(*, revision: str | None = None,
       * the corpus JSONL + receipt stage from data/laya (spec constant).
     """
     spec = _spec()
+    from cli.kaggle_kernels import KaggleKernels
+
     if spec.laya_decision_epochs <= 0:
         raise RuntimeError(
             "config laya.laya_decision_epochs <= 0: the laya lane is "
@@ -2688,25 +2700,14 @@ def stage_finetune_kernel(*, revision: str | None = None,
     stage = staging_dir() / "kaggle" / FINETUNE_DECISION
     stage.mkdir(parents=True, exist_ok=True)
     tag = run_tag or spec.run_tag_prefix + decision_tag()
-    metadata: dict[str, Any] = {
-        "id": slug,
-        "title": slug.rsplit("/", 1)[-1].replace("-", " ").title(),
-        "code_file": FINETUNE_CODE_FILE,
-        "language": "python",
-        "kernel_type": "script",
-        "enable_gpu": True,
-        # single T4: the payload never requests the double accelerator;
-        # the script itself pins CUDA_VISIBLE_DEVICES=0.
-        "enable_internet": True,
-        # THE CORPUS + THE BASE CHECKPOINT TRAVEL AS DATASETS: kernels push
-        # does NOT ship the co-located JSONL files, and the 647 MB base
-        # checkpoint cannot ride git — attach the corpus slug AND the
-        # base-model archive dataset (er-laya-base).
-        "dataset_sources": [dataset_slug, base_dataset],
-        "kernel_sources": [],
-        "competition_sources": [],
-        "is_private": True,
-    }
+    metadata: dict[str, Any] = KaggleKernels.kernel_metadata(
+        slug, FINETUNE_CODE_FILE, enable_gpu=True,
+        dataset_sources=[dataset_slug, base_dataset])
+    # single T4: the payload never requests the double accelerator; the script
+    # itself pins CUDA_VISIBLE_DEVICES=0. THE CORPUS + THE BASE CHECKPOINT
+    # TRAVEL AS DATASETS: kernels push does NOT ship the co-located JSONL files,
+    # and the 647 MB base checkpoint cannot ride git — attach the corpus slug
+    # AND the base-model archive dataset (er-laya-base).
     recipe = finetune_config(spec)
     values = {
         "LAYA_PACKAGE": spec.finetune_package,
@@ -2789,6 +2790,8 @@ def stage_finetune_eval_kernel(*, revision: str | None = None,
     CHECKPOINT_PATH and takes precedence in-kernel.
     """
     spec = _spec()
+    from cli.kaggle_kernels import KaggleKernels
+
     if spec.laya_decision_epochs <= 0:
         raise RuntimeError(
             "config laya.laya_decision_epochs <= 0: the laya lane is "
@@ -2831,23 +2834,13 @@ def stage_finetune_eval_kernel(*, revision: str | None = None,
     dataset_sources = [dataset_slug]
     if ckpt_dataset and not checkpoint_path:
         dataset_sources.append(ckpt_dataset)
-    metadata: dict[str, Any] = {
-        "id": slug,
-        "title": slug.rsplit("/", 1)[-1].replace("-", " ").title(),
-        "code_file": FINETUNE_EVAL_CODE_FILE,
-        "language": "python",
-        "kernel_type": "script",
-        "enable_gpu": True,
-        # single T4: the payload never requests the double accelerator.
-        "enable_internet": True,
-        # THE HELD-OUT SPLIT + THE CHECKPOINT TRAVEL AS DATASETS: the corpus
-        # dataset carries the JSONL split, the checkpoint dataset carries
-        # the fine-tuned checkpoint dir (rl_agent_config.json).
-        "dataset_sources": dataset_sources,
-        "kernel_sources": [],
-        "competition_sources": [],
-        "is_private": True,
-    }
+    metadata: dict[str, Any] = KaggleKernels.kernel_metadata(
+        slug, FINETUNE_EVAL_CODE_FILE, enable_gpu=True,
+        dataset_sources=dataset_sources)
+    # single T4: the payload never requests the double accelerator. THE
+    # HELD-OUT SPLIT + THE CHECKPOINT TRAVEL AS DATASETS: the corpus dataset
+    # carries the JSONL split, the checkpoint dataset carries the fine-tuned
+    # checkpoint dir (rl_agent_config.json).
     eval_jsonl = FINETUNE_EVAL_SPLIT_FILES[split]
     calibration = eval_calibration_config(spec)
     values = {
@@ -3053,10 +3046,18 @@ def push_kaggle_kernel(stage_dir: Path, *, execute: bool,
     Executed: requires the staged metadata file (--activate gate), runs
     the laya push preflight (_staged_laya_push_preflight), pushes, and
     embeds the CLI's own output in the raised RuntimeError on a failing
-    returncode.
+    returncode. The stages are delegated to the kaggle owners where they are
+    shared: the argv token shape
+    (:meth:`cli.kaggle_kernels.KaggleKernels.kernels_push_argv`) and the
+    clear/push/capture session sequence
+    (:meth:`cli.kaggle_kernels.KaggleKernels.push_with_session_capture`). The
+    argv PREFIX differs on purpose (``python -m kaggle`` here, the resolved
+    kaggle binary in the clone lane), so the emitted argv bytes are unchanged.
     """
-    argv = [sys.executable, "-m", "kaggle", "kernels", "push",
-            "-p", str(stage_dir)]
+    from cli.kaggle_kernels import KaggleKernels
+
+    argv = KaggleKernels.kernels_push_argv([sys.executable, "-m", "kaggle"],
+                                           stage_dir)
     plan: dict[str, Any] = {"mode": "executed" if execute else "dry-run",
                             "argv": argv, "stage": str(stage_dir)}
     if not execute:
@@ -3069,30 +3070,30 @@ def push_kaggle_kernel(stage_dir: Path, *, execute: bool,
             f"{stage_dir} (kernel-metadata.json is missing); stage first "
             "(--what stage-kernel)")
     _staged_laya_push_preflight(Path(stage_dir))
-    from cli import kaggle_lane as lane
 
     slug = json.loads(metadata_file.read_text(encoding="utf-8"))["id"]
+
+    def push() -> None:
+        """Run the exact staged argv; embed the CLI output on a failing rc."""
+        result = subprocess.run(argv, cwd=TRAIN_ROOT, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, text=True)
+        output = result.stdout or ""
+        rc = result.returncode
+        plan["returncode"] = rc
+        if rc != 0:
+            tail = output.strip()[-4000:] or "(kaggle produced no output)"
+            raise RuntimeError(
+                f"kaggle command failed (rc={rc}): {' '.join(argv)}\n"
+                f"--- kaggle output ---\n{tail}")
+
     # Record the session id at launch (the capture point the verified stop
     # reads): a later stop then cancels the EXACT session via the SDK instead
-    # of a blind version replace. Drop any stale id first.
-    lane.clear_kernel_session_id(slug)
-    result = subprocess.run(argv, cwd=TRAIN_ROOT, stdout=subprocess.PIPE,
-                            stderr=subprocess.STDOUT, text=True)
-    output = result.stdout or ""
-    rc = result.returncode
-    plan["returncode"] = rc
-    if rc != 0:
-        tail = output.strip()[-4000:] or "(kaggle produced no output)"
-        raise RuntimeError(
-            f"kaggle command failed (rc={rc}): {' '.join(argv)}\n"
-            f"--- kaggle output ---\n{tail}")
+    # of a blind version replace. Drop any stale id first. The clear/push/
+    # capture sequence is the shared `KaggleKernels` one (the laya lane keeps
+    # its own argv/runner above: `python -m kaggle`, not the resolved binary).
+    captured = KaggleKernels.push_with_session_capture(slug, push)
     plan["pushed"] = True
-    try:
-        captured = lane.capture_kernel_session_id(slug)
-        plan["session_id"] = captured.get("session_id")
-    except Exception as error:  # noqa: BLE001 - best-effort launch aid
-        plan["session_id"] = None
-        _log_lane(f"[{slug}] session-id capture skipped: {error}")
+    plan["session_id"] = captured.get("session_id")
     _log_lane(f"pushed kernel payload: {' '.join(argv)} rc=0 "
               f"session_id={plan.get('session_id')}")
     return plan
@@ -3123,7 +3124,17 @@ def collect_kaggle_result(decision_kind: str, slug: str, *,
     ``plan["traceability_artifacts"]["record_grain"]`` names the artifact. A
     member that carries no grain is reported as an explicit ``not_applicable``
     entry, never skipped.
+
+    Delegation: the fetch argv token shape is the shared
+    :meth:`cli.kaggle_kernels.KaggleKernels.kernels_output_argv` (the kaggle
+    lane's :meth:`cli.kaggle_outputs.KaggleOutputs.fetch_kernel_output` builds
+    the SAME tokens with the resolved binary as its prefix). The verify/install
+    contract stays laya's own on purpose: a laya output is a plain ``*.tar.gz``
+    with an in-archive receipt, not a manifest/Bundle-role archive, so the
+    kaggle lane's manifest fetch cannot accept it.
     """
+    from cli.kaggle_kernels import KaggleKernels
+
     plan: dict[str, Any] = {"mode": "executed" if execute else "dry-run",
                             "decision_kind": decision_kind, "slug": slug}
     if not execute:
@@ -3134,8 +3145,9 @@ def collect_kaggle_result(decision_kind: str, slug: str, *,
         shutil.rmtree(stage)
     stage.mkdir(parents=True)
     result = subprocess.run(
-        [sys.executable, "-m", "kaggle", "kernels", "output", slug,
-         "-p", str(stage)], cwd=TRAIN_ROOT, stdout=subprocess.PIPE,
+        KaggleKernels.kernels_output_argv([sys.executable, "-m", "kaggle"],
+                                         slug, stage),
+        cwd=TRAIN_ROOT, stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT, text=True)
     if result.returncode != 0:
         raise RuntimeError(

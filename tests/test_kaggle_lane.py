@@ -507,7 +507,7 @@ def test_kernel_identities_resolve_every_kind_from_config(tmp_path, monkeypatch)
     # own manifest+archive pair; the others template the result name)
     assert identities["train"].code_file == spec.files.code_files["train"]
     assert identities["embed"].result_name == spec.files.result_names["embed"]
-    assert identities["finalize"].result_name == kaggle_lane.FINALIZE_RESULT_NAME
+    assert identities["finalize"].result_name == spec.files.result_names["finalize"]
     assert identities["finalize"].bundle_role == "result"
     assert identities["bundle"].bundle_role == "inputs"
     # The train kernel ships the suite's own sealed result Bundle, so its fetched
@@ -517,7 +517,7 @@ def test_kernel_identities_resolve_every_kind_from_config(tmp_path, monkeypatch)
     assert identities["embed"].bundle_role is None
     assert identities["bundle"].manifest_name(spec.files) == spec.files.bundle_receipt
     assert identities["finalize"].manifest_name(spec.files) == \
-        spec.files.result_manifest.format(kind=kaggle_lane.FINALIZE_RESULT_NAME)
+        spec.files.result_manifest.format(kind=spec.files.result_names["finalize"])
     # push_kernel reverse-maps a staged code file back to ONE kind
     code_files = [identity.code_file for identity in identities.values()]
     assert len(set(code_files)) == len(code_files) == 4
@@ -528,6 +528,28 @@ def test_kernel_identities_resolve_every_kind_from_config(tmp_path, monkeypatch)
     assert kaggle_lane.kernel_identity("cpu", spec).kind == "bundle"
     assert kaggle_lane.kernel_identity("finalize", spec).kind == "finalize"
     assert kaggle_lane.AUTOWATCH_WHICH["finalize"] == "finalize"
+
+
+def test_finalize_names_come_from_config_not_lane_literals(tmp_path, monkeypatch):
+    """Item 4 (audit 2026-10-08): the finalize code file / result name are
+    config-owned (kaggle.files.code_files/result_names finalize keys), so the
+    lane spells neither literal and a config rename flows through."""
+    spec = _kernel_spec(tmp_path, monkeypatch)
+    assert spec.files.code_files["finalize"] == "finalize_cpu.py"
+    assert spec.files.result_names["finalize"] == "finalized_bundle"
+    spec.files.code_files["finalize"] = "renamed_finalize.py"
+    spec.files.result_names["finalize"] = "renamed_result"
+    identity = kaggle_lane.kernel_identity("finalize", spec)
+    assert identity.code_file == "renamed_finalize.py"
+    assert identity.result_name == "renamed_result"
+    assert identity.manifest_name(spec.files) == \
+        spec.files.result_manifest.format(kind="renamed_result")
+
+
+def test_the_committed_config_declares_the_finalize_names():
+    cfg = common.training_cfg()
+    assert cfg.kaggle.files.code_files["finalize"] == "finalize_cpu.py"
+    assert cfg.kaggle.files.result_names["finalize"] == "finalized_bundle"
 
 
 def test_fetch_kernel_output_rejects_an_unknown_kind(tmp_path, monkeypatch):
@@ -1703,3 +1725,34 @@ def test_chain_with_embed_refuses_an_unconfigured_objective(tmp_path, monkeypatc
     with pytest.raises(RuntimeError, match="embed objective"):
         kaggle_lane.run_chain(cohort="10k", with_embed=True, execute=False)
 
+
+
+def test_stream_kernel_logs_persists_reported_session_id(tmp_path, monkeypatch):
+    """A kernel self-reports KAGGLE_KERNEL_RUN_ID on stdout; the follower must
+    persist it as <kernel>.session_id so the verified in-place stop can target
+    the exact session (the log-stream URL carries no id)."""
+    import types
+    import kagglesdk.kaggle_client
+    import kagglesdk.kernels.types.kernels_api_service
+
+    _kernel_spec(tmp_path, monkeypatch, gpu_kernel_slug="owner/er-train-gpu")
+    frames = [
+        'data: {"stream_name":"stdout","time":1,"data":"[kaggle-session] '
+        'KAGGLE_KERNEL_RUN_ID=123456789 KAGGLE_SESSION_ID= HOSTNAME=x\\n"}',
+    ]
+
+    class Stream:
+        def iter_lines(self):
+            for frame in frames:
+                yield frame
+
+    fake_api = types.SimpleNamespace(
+        get_kernel_session_logs_stream=lambda request: Stream())
+    monkeypatch.setattr(
+        kagglesdk.kaggle_client, "KaggleClient",
+        lambda env: types.SimpleNamespace(kernels=types.SimpleNamespace(
+            kernels_api_client=fake_api)))
+
+    kaggle_lane.stream_kernel_logs("owner/er-train-gpu")
+    session_file = (tmp_path / "logs" / "kaggle" / "er-train-gpu.session_id")
+    assert session_file.read_text().strip() == "123456789"
