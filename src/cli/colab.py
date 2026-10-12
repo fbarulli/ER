@@ -982,9 +982,8 @@ def start_live_log() -> None:
     TRAINING_LOG_PATH = lane_path
     SETUP_TIMING_LOG_PATH = lane_path
     lane_path.parent.mkdir(parents=True, exist_ok=True)
-    lane_path.write_text("", encoding="utf-8")  # exactly one truncation per run
+    handle = lane_path.open("w", encoding="utf-8")  # one fresh file per run
     _setup_timing_active = True
-    handle = lane_path.open("a", encoding="utf-8")
     _live_log = handle
     _training_log = handle
     _original_stdout = sys.stdout
