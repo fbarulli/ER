@@ -323,14 +323,15 @@ publish to the wrong target.
 
 ## Env / edge rules worth pinning
 
-- Prepared-bundle seal (owner order 2026-10-12): GPU kernels load bundles
-  through the trust boundary — `training.prepared_bundle.load_prepared_bundle`
-  asserts the CPU-bundle-process seal recorded in the sidecar manifest and
-  recomputes nothing on the accelerator; a missing/partial seal fails loud.
-  All rechecks (`verify_prepared_bundle`) run on the CPU bundle lane.
-- `PREPARED_BUNDLE_DRIFT_STRICT` (src/training/prepared_bundle.py): retired
-  policy record (owner order 2026-10-07) — the env form still parses, nothing
-  acts on it.
+- Prepared-bundle seal (owner ruling 2026-10-13): GPU kernels load bundles
+  through pure IO — `training.prepared_bundle.load_prepared_bundle` reads the
+  manifest + payload and logs the sidecar's `seal_revision` as provenance; it
+  never gates and recomputes nothing on the accelerator. All checks
+  (`verify_prepared_bundle`, sealed pre-delivery by `seal_prepared_bundle`) run
+  on the CPU bundle lane.
+- Drift policy deleted (owner ruling 2026-10-13): `PREPARED_BUNDLE_DRIFT_STRICT`
+  and `BundleDriftPolicy` no longer exist; recorded masking/easy provenance is
+  never compared in any lane.
 - The train kernel refuses a moved tip (`branch tip moved: cloned %s but the
   kernel pins %s`) — regenerate the kernel rather than chasing HEAD
   (kaggle_kernel_templates.py:132, 239).
